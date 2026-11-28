@@ -1,0 +1,26 @@
+<resources>
+    <string name="app_name">CowBay Chat</string>
+    <string name="tagline">Real-time messaging backed by local SQLite &amp; WebSocket relay</string>
+    <string name="tab_chats">Chats</string>
+    <string name="tab_contacts">Contacts</string>
+    <string name="tab_sync_profile">Sync &amp; Profile</string>
+    <string name="auth_sign_in">Sign In</string>
+    <string name="auth_create_account">Create Account</string>
+    <string name="auth_username_label">Username</string>
+    <string name="auth_display_name_label">Display Name</string>
+    <string name="auth_phone_label">Phone or Handle</string>
+    <string name="auth_password_label">Password</string>
+    <string name="auth_bio_label">Status Bio</string>
+    <string name="empty_chats_title">No conversations yet</string>
+    <string name="empty_chats_subtitle">Start a new conversation or add a local contact. Messages save instantly to SQLite and transmit over WebSocket when connected.</string>
+    <string name="action_new_chat">New Chat</string>
+    <string name="action_send">Send</string>
+    <string name="action_connect">Connect</string>
+    <string name="action_disconnect">Disconnect</string>
+    <string name="action_sign_out">Sign Out</string>
+    <string name="ws_default_url">ws://10.0.2.2:8080/ws</string>
+    <string name="cd_login_hero">CowBay Chat messaging network banner</string>
+    <string name="cd_empty_chats">Start a conversation illustration</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_send_message">Send message</string>
+</resources>

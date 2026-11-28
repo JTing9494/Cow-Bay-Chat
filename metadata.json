@@ -1,0 +1,6 @@
+{
+  "name": "CowBay Chat",
+  "description": "Real-time WhatsApp-style messaging app for Android with Google Sign-In, cloud-synced conversations and profiles, and optional WebSocket relay support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
