@@ -861,9 +861,14 @@ private fun SyncAndProfileTabContent(
                         .testTag("ws_url_input"),
                 )
 
-                if (wsConnectionState is WsConnectionState.Error) {
+                val socketNote = when (wsConnectionState) {
+                    is WsConnectionState.Error -> wsConnectionState.message
+                    is WsConnectionState.Reconnecting -> wsConnectionState.message
+                    else -> null
+                }
+                if (socketNote != null) {
                     Text(
-                        text = "Socket note: ${wsConnectionState.message}",
+                        text = "Socket note: $socketNote",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -873,8 +878,10 @@ private fun SyncAndProfileTabContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
+                    // While retrying, the button offers Disconnect so the user can stop the retries.
                     val isConnected = wsConnectionState is WsConnectionState.Connected ||
-                        wsConnectionState is WsConnectionState.Connecting
+                        wsConnectionState is WsConnectionState.Connecting ||
+                        wsConnectionState is WsConnectionState.Reconnecting
                     Button(
                         onClick = {
                             if (isConnected) onDisconnectWebSocket() else onConnectWebSocket(wsUrlInput)

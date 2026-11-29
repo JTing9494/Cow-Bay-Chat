@@ -26,4 +26,6 @@ sealed interface WsConnectionState {
     data class Connecting(val url: String) : WsConnectionState
     data class Connected(val url: String, val connectedAtMs: Long) : WsConnectionState
     data class Error(val url: String, val message: String) : WsConnectionState
+    /** The connection dropped unexpectedly; the next attempt starts in [retryInMs]. */
+    data class Reconnecting(val url: String, val message: String, val retryInMs: Long) : WsConnectionState
 }

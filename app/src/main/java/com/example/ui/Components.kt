@@ -154,6 +154,12 @@ fun WsStatusPill(
             MaterialTheme.colorScheme.onSecondaryContainer,
             Icons.Outlined.Sync
         )
+        is WsConnectionState.Reconnecting -> Quad(
+            "Reconnecting...",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            Icons.Outlined.Sync
+        )
         is WsConnectionState.Error -> Quad(
             "SQLite Local",
             MaterialTheme.colorScheme.surfaceVariant,

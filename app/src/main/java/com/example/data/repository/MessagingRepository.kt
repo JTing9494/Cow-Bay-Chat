@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import androidx.room.withTransaction
 import com.example.data.local.AppDatabase
 import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
@@ -22,7 +23,6 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
-import kotlin.math.abs
 
 class MessagingRepository(
     private val db: AppDatabase,
@@ -70,6 +70,7 @@ class MessagingRepository(
                     val activeId = prefs.activeUserIdFlow.firstOrNull()
                     if (!activeId.isNullOrBlank()) {
                         flushPendingMessages(activeId)
+                        flushReadReceipts(activeId)
                     }
                 }
             }
@@ -136,7 +137,7 @@ class MessagingRepository(
             passwordSalt = salt,
             bio = cleanBio,
             statusText = "Available",
-            avatarColorIndex = abs(cleanUsername.hashCode()) % 8,
+            avatarColorIndex = Math.floorMod(cleanUsername.hashCode(), 8),
             createdAt = System.currentTimeMillis(),
             updatedAt = System.currentTimeMillis(),
         )
@@ -227,7 +228,7 @@ class MessagingRepository(
             ?: peerDisplayNameRaw.trim().ifBlank { peerUsername.replaceFirstChar { it.uppercase() } }
         val peerPhone = registeredPeer?.phoneNumber ?: peerPhoneRaw.trim()
         val peerBio = registeredPeer?.bio ?: "CowBay Chat Contact"
-        val colorIndex = registeredPeer?.avatarColorIndex ?: (abs(peerUsername.hashCode()) % 8)
+        val colorIndex = registeredPeer?.avatarColorIndex ?: Math.floorMod(peerUsername.hashCode(), 8)
 
         val conversationId = "${ownerUser.id}__$peerId"
         val conversation = ConversationEntity(
@@ -248,8 +249,47 @@ class MessagingRepository(
         return Result.success(conversationId)
     }
 
+    /** Clears the unread badge and tells the sender which messages were read (F-07). */
     suspend fun markConversationRead(conversationId: String) {
         conversationDao.markConversationRead(conversationId)
+        val conversation = conversationDao.getConversationById(conversationId) ?: return
+        sendReadReceipts(conversation)
+    }
+
+    /**
+     * Sends a read receipt for each incoming message in [conversation] not yet acknowledged.
+     * A sender on this device is updated directly; a remote sender gets READ_RECEIPT via the
+     * relay, and messages stay pending (and are retried on reconnect) if the relay is offline.
+     */
+    private suspend fun sendReadReceipts(conversation: ConversationEntity) {
+        val awaiting = messageDao.getIncomingAwaitingReadReceipt(conversation.id)
+        if (awaiting.isEmpty()) return
+        val reader = userDao.getUserById(conversation.ownerUserId) ?: return
+        val localSender = userDao.getUserByUsername(conversation.peerUsername)
+        for (message in awaiting) {
+            val acknowledged = if (localSender != null) {
+                messageDao.updateOwnOutgoingStatus(message.id.removeSuffix("_rx"), localSender.id, "READ")
+                true
+            } else {
+                wsClient.sendEnvelope(
+                    WsEnvelope(
+                        type = "READ_RECEIPT",
+                        id = message.id,
+                        senderId = reader.id,
+                        senderUsername = reader.username,
+                        recipientUsername = conversation.peerUsername,
+                        status = "READ",
+                    )
+                )
+            }
+            if (acknowledged) messageDao.updateDeliveryStatus(message.id, "READ")
+        }
+    }
+
+    private suspend fun flushReadReceipts(ownerUserId: String) {
+        for (conversation in conversationDao.getReadConversations(ownerUserId)) {
+            sendReadReceipts(conversation)
+        }
     }
 
     suspend fun togglePinConversation(conversationId: String, isPinned: Boolean) {
@@ -291,72 +331,87 @@ class MessagingRepository(
             timestamp = now,
         )
         val payloadJson = wsClient.serializeEnvelope(envelope)
-        val sentViaWs = wsClient.sendEnvelope(envelope)
 
-        // Check if peer is also a registered local SQLite profile on this device for seamless local multi-account testing
+        // A peer registered on this same device is delivered locally only. Its username on the
+        // relay (if any) belongs to this device too, so relaying would just create a duplicate.
         val localPeer = userDao.getUserByUsername(conversation.peerUsername)
-        val status = when {
-            sentViaWs -> "SENT_WS"
-            localPeer != null -> "DELIVERED"
-            else -> "PENDING_LOCAL"
-        }
 
-        val outgoingMessage = MessageEntity(
-            id = messageId,
-            conversationId = conversation.id,
-            senderId = sender.id,
-            recipientId = conversation.peerUserId,
-            body = cleanBody,
-            replyToBody = replyToBody,
-            payloadJson = payloadJson,
-            deliveryStatus = status,
-            timestampMs = now,
-            isOutgoing = true,
-        )
-        messageDao.insertMessage(outgoingMessage)
-        conversationDao.upsertConversation(
-            conversation.copy(
-                lastMessagePreview = cleanBody,
-                lastMessageTimestamp = now,
-                unreadCount = 0,
-            )
-        )
-
-        if (localPeer != null) {
-            val peerConvId = "${localPeer.id}__${sender.id}"
-            val existingPeerConv = conversationDao.getConversationById(peerConvId)
-            val peerConv = (existingPeerConv ?: ConversationEntity(
-                id = peerConvId,
-                ownerUserId = localPeer.id,
-                peerUserId = sender.id,
-                peerUsername = sender.username,
-                peerDisplayName = sender.displayName,
-                peerPhone = sender.phoneNumber,
-                peerBio = sender.bio,
-                peerAvatarColorIndex = sender.avatarColorIndex,
-            )).copy(
-                lastMessagePreview = cleanBody,
-                lastMessageTimestamp = now,
-                unreadCount = (existingPeerConv?.unreadCount ?: 0) + 1,
-            )
-            conversationDao.upsertConversation(peerConv)
+        // Store first, send second: an ACK can then never arrive for a row that does not exist yet.
+        db.withTransaction {
             messageDao.insertMessage(
                 MessageEntity(
-                    id = "${messageId}_rx",
-                    conversationId = peerConvId,
+                    id = messageId,
+                    conversationId = conversation.id,
                     senderId = sender.id,
-                    recipientId = localPeer.id,
+                    recipientId = conversation.peerUserId,
                     body = cleanBody,
                     replyToBody = replyToBody,
                     payloadJson = payloadJson,
-                    deliveryStatus = "DELIVERED",
+                    deliveryStatus = if (localPeer != null) "DELIVERED" else "PENDING_LOCAL",
                     timestampMs = now,
-                    isOutgoing = false,
+                    isOutgoing = true,
                 )
             )
+            conversationDao.upsertConversation(
+                conversation.copy(
+                    lastMessagePreview = cleanBody,
+                    lastMessageTimestamp = now,
+                    unreadCount = 0,
+                )
+            )
+            if (localPeer != null) {
+                deliverToLocalPeer(sender, localPeer, messageId, cleanBody, replyToBody, payloadJson, now)
+            }
         }
 
+        if (localPeer == null && wsClient.sendEnvelope(envelope)) {
+            // Forward-only update: if the relay's ACK already marked it DELIVERED, this is a no-op.
+            messageDao.updateOwnOutgoingStatus(messageId, sender.id, "SENT_WS")
+        }
         return Result.success(Unit)
+    }
+
+    private suspend fun deliverToLocalPeer(
+        sender: UserProfileEntity,
+        localPeer: UserProfileEntity,
+        messageId: String,
+        body: String,
+        replyToBody: String?,
+        payloadJson: String,
+        now: Long,
+    ) {
+        val peerConvId = "${localPeer.id}__${sender.id}"
+        val inserted = messageDao.insertMessageIfAbsent(
+            MessageEntity(
+                id = "${messageId}_rx",
+                conversationId = peerConvId,
+                senderId = sender.id,
+                recipientId = localPeer.id,
+                body = body,
+                replyToBody = replyToBody,
+                payloadJson = payloadJson,
+                deliveryStatus = "DELIVERED",
+                timestampMs = now,
+                isOutgoing = false,
+            )
+        )
+        if (inserted == -1L) return
+        val existingPeerConv = conversationDao.getConversationById(peerConvId)
+        val peerConv = (existingPeerConv ?: ConversationEntity(
+            id = peerConvId,
+            ownerUserId = localPeer.id,
+            peerUserId = sender.id,
+            peerUsername = sender.username,
+            peerDisplayName = sender.displayName,
+            peerPhone = sender.phoneNumber,
+            peerBio = sender.bio,
+            peerAvatarColorIndex = sender.avatarColorIndex,
+        )).copy(
+            lastMessagePreview = body,
+            lastMessageTimestamp = now,
+            unreadCount = (existingPeerConv?.unreadCount ?: 0) + 1,
+        )
+        conversationDao.upsertConversation(peerConv)
     }
 
     suspend fun connectWebSocket(url: String, user: UserProfileEntity) {
@@ -397,7 +452,7 @@ class MessagingRepository(
                 timestamp = msg.timestampMs,
             )
             if (wsClient.sendEnvelope(envelope)) {
-                messageDao.updateDeliveryStatus(msg.id, "SENT_WS")
+                messageDao.updateOwnOutgoingStatus(msg.id, senderId, "SENT_WS")
             }
         }
     }
@@ -421,39 +476,44 @@ class MessagingRepository(
                 if (!EnvelopeRouting.isAddressedTo(envelope, activeUser.id, activeUser.username)) return
                 val peerUsername = envelope.senderUsername.trim().removePrefix("@").lowercase()
                 if (peerUsername.isBlank() || peerUsername == activeUser.username.lowercase()) return
-                // Reuse the chat opened by username (peer_<name>) so a remote reply lands in it.
-                val existingConv = conversationDao.getConversationByPeerUsername(activeUser.id, peerUsername)
-                val peerId = existingConv?.peerUserId
-                    ?: envelope.senderId.ifBlank { EnvelopeRouting.remotePeerId(peerUsername) }
-                val convId = existingConv?.id ?: "${activeUser.id}__$peerId"
-                val conv = (existingConv ?: ConversationEntity(
-                    id = convId,
-                    ownerUserId = activeUser.id,
-                    peerUserId = peerId,
-                    peerUsername = peerUsername,
-                    peerDisplayName = envelope.senderDisplayName.ifBlank { peerUsername },
-                    peerAvatarColorIndex = abs(peerUsername.hashCode()) % 8,
-                )).copy(
-                    lastMessagePreview = envelope.body,
-                    lastMessageTimestamp = envelope.timestamp,
-                    unreadCount = (existingConv?.unreadCount ?: 0) + 1,
-                )
-                conversationDao.upsertConversation(conv)
                 val msgId = envelope.id.ifBlank { "ws_${UUID.randomUUID().toString().take(12)}" }
-                messageDao.insertMessage(
-                    MessageEntity(
-                        id = msgId,
-                        conversationId = convId,
-                        senderId = peerId,
-                        recipientId = activeUser.id,
-                        body = envelope.body,
-                        replyToBody = envelope.replyToBody,
-                        payloadJson = wsClient.serializeEnvelope(envelope),
-                        deliveryStatus = "DELIVERED",
-                        timestampMs = envelope.timestamp,
-                        isOutgoing = false,
+                // One transaction: a redelivered id changes nothing, a new one adds exactly one
+                // message and one unread (F-07). IGNORE also stops a frame overwriting a stored message.
+                db.withTransaction {
+                    // Reuse the chat opened by username (peer_<name>) so a remote reply lands in it.
+                    val existingConv = conversationDao.getConversationByPeerUsername(activeUser.id, peerUsername)
+                    val peerId = existingConv?.peerUserId
+                        ?: envelope.senderId.ifBlank { EnvelopeRouting.remotePeerId(peerUsername) }
+                    val convId = existingConv?.id ?: "${activeUser.id}__$peerId"
+                    val inserted = messageDao.insertMessageIfAbsent(
+                        MessageEntity(
+                            id = msgId,
+                            conversationId = convId,
+                            senderId = peerId,
+                            recipientId = activeUser.id,
+                            body = envelope.body,
+                            replyToBody = envelope.replyToBody,
+                            payloadJson = wsClient.serializeEnvelope(envelope),
+                            deliveryStatus = "DELIVERED",
+                            timestampMs = envelope.timestamp,
+                            isOutgoing = false,
+                        )
                     )
-                )
+                    if (inserted == -1L) return@withTransaction
+                    val conv = (existingConv ?: ConversationEntity(
+                        id = convId,
+                        ownerUserId = activeUser.id,
+                        peerUserId = peerId,
+                        peerUsername = peerUsername,
+                        peerDisplayName = envelope.senderDisplayName.ifBlank { peerUsername },
+                        peerAvatarColorIndex = Math.floorMod(peerUsername.hashCode(), 8),
+                    )).copy(
+                        lastMessagePreview = envelope.body,
+                        lastMessageTimestamp = envelope.timestamp,
+                        unreadCount = (existingConv?.unreadCount ?: 0) + 1,
+                    )
+                    conversationDao.upsertConversation(conv)
+                }
             }
         }
     }
