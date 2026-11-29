@@ -4,7 +4,8 @@ import com.squareup.moshi.JsonClass
 
 @JsonClass(generateAdapter = true)
 data class WsEnvelope(
-    val type: String, // AUTH, CHAT_MESSAGE, ACK, READ_RECEIPT, TYPING, PROFILE_SYNC
+    // AUTH, AUTH_OK, AUTH_ERROR, CHAT_MESSAGE, ACK, QUEUED, DELIVERED, READ_RECEIPT, TYPING, ERROR
+    val type: String,
     val id: String = "",
     val conversationId: String = "",
     val senderId: String = "",
@@ -16,6 +17,8 @@ data class WsEnvelope(
     val replyToBody: String? = null,
     val status: String = "",
     val timestamp: Long = System.currentTimeMillis(),
+    /** Per-device relay secret, sent only in AUTH. Never logged. */
+    val authToken: String? = null,
 )
 
 sealed interface WsConnectionState {

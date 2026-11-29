@@ -1,0 +1,3 @@
+node_modules/
+# Account registry and offline queue (token hashes, queued message text): never commit.
+data/

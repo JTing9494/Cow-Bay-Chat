@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import java.security.SecureRandom
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "pulsechat_prefs")
 
@@ -39,6 +40,22 @@ class SessionPreferences(private val context: Context) {
                 prefs[Keys.ACTIVE_USER_ID] = userId
             }
         }
+    }
+
+    /**
+     * Random 256-bit secret that proves to the relay this device owns [userId]'s username.
+     * Created on first connect and reused afterwards; DataStore is excluded from backups.
+     */
+    suspend fun getOrCreateRelayToken(userId: String): String {
+        val key = stringPreferencesKey("relay_token_$userId")
+        var token = ""
+        context.dataStore.edit { prefs ->
+            token = prefs[key] ?: ByteArray(32)
+                .also { SecureRandom().nextBytes(it) }
+                .joinToString("") { "%02x".format(it) }
+                .also { prefs[key] = it }
+        }
+        return token
     }
 
     suspend fun setWsServerUrl(url: String) {

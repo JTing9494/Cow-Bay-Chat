@@ -60,7 +60,12 @@ class WebSocketRelayClient(
 
     fun serializeEnvelope(envelope: WsEnvelope): String = envelopeAdapter.toJson(envelope)
 
-    fun connect(url: String, user: UserProfileEntity) {
+    /**
+     * Opens the relay socket and sends AUTH with this device's [authToken]. The state only
+     * becomes [WsConnectionState.Connected] (which releases queued messages) once the relay
+     * answers AUTH_OK; AUTH_ERROR closes the socket and reports the reason.
+     */
+    fun connect(url: String, user: UserProfileEntity, authToken: String) {
         val trimmed = url.trim()
         val ownerId = user.id
         val schemeError = when {
@@ -105,10 +110,6 @@ class WebSocketRelayClient(
             request,
             object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
-                    _connectionState.value = WsConnectionState.Connected(
-                        url = trimmed,
-                        connectedAtMs = System.currentTimeMillis()
-                    )
                     val authEnvelope = WsEnvelope(
                         type = "AUTH",
                         id = "auth_${System.currentTimeMillis()}",
@@ -117,16 +118,16 @@ class WebSocketRelayClient(
                         senderDisplayName = user.displayName,
                         status = user.statusText,
                         timestamp = System.currentTimeMillis(),
+                        authToken = authToken,
                     )
-                    val json = serializeEnvelope(authEnvelope)
-                    webSocket.send(json)
+                    webSocket.send(serializeEnvelope(authEnvelope))
                     _wireEvents.tryEmit(
                         WsWireEvent(
                             ownerUserId = ownerId,
                             direction = "OUTBOUND",
                             frameType = "AUTH",
-                            payloadJson = json,
-                            statusNote = "Handshake authenticated as @${user.username}"
+                            payloadJson = serializeEnvelope(EnvelopeRouting.redactForLog(authEnvelope)),
+                            statusNote = "Sent AUTH as @${user.username}; waiting for relay"
                         )
                     )
                 }
@@ -134,6 +135,21 @@ class WebSocketRelayClient(
                 override fun onMessage(webSocket: WebSocket, text: String) {
                     try {
                         val parsed = envelopeAdapter.fromJson(text)
+                        if (parsed != null && webSocket === activeSocket) {
+                            when (parsed.type.uppercase()) {
+                                "AUTH_OK" -> _connectionState.value = WsConnectionState.Connected(
+                                    url = trimmed,
+                                    connectedAtMs = System.currentTimeMillis()
+                                )
+                                "AUTH_ERROR" -> {
+                                    _connectionState.value = WsConnectionState.Error(
+                                        url = trimmed,
+                                        message = parsed.body.ifBlank { "Relay rejected the sign-in (${parsed.status})" }
+                                    )
+                                    webSocket.close(1000, null)
+                                }
+                            }
+                        }
                         if (parsed != null) {
                             val isChat = parsed.type.equals("CHAT_MESSAGE", ignoreCase = true)
                             if (isChat && !EnvelopeRouting.isAddressedTo(parsed, user.id, user.username)) {

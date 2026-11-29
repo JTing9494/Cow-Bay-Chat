@@ -361,7 +361,7 @@ class MessagingRepository(
 
     suspend fun connectWebSocket(url: String, user: UserProfileEntity) {
         prefs.setWsServerUrl(url)
-        wsClient.connect(url, user)
+        wsClient.connect(url, user, prefs.getOrCreateRelayToken(user.id))
     }
 
     fun disconnectWebSocket() {

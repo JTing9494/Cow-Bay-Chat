@@ -173,7 +173,7 @@ class PrivacyIsolationTest {
         val client = WebSocketRelayClient(allowCleartext = false)
         val user = UserProfileEntity("usr_bob", "bob", "Bob", "@bob", "h", "s")
 
-        client.connect("ws://192.168.1.10:8080/ws", user)
+        client.connect("ws://192.168.1.10:8080/ws", user, "00".repeat(32))
 
         val state = client.connectionState.value
         assertTrue(state is WsConnectionState.Error)
@@ -188,6 +188,29 @@ class PrivacyIsolationTest {
         assertFalse(json.contains("secret for bob"))
         assertFalse(json.contains("earlier"))
         assertTrue(json.contains("[redacted 14 chars]"))
+
+        val auth = WsEnvelope(type = "AUTH", senderUsername = "bob", authToken = "ab".repeat(32))
+        val authJson = WebSocketRelayClient(allowCleartext = true)
+            .serializeEnvelope(EnvelopeRouting.redactForLog(auth))
+        assertFalse(authJson.contains("ab".repeat(32)))
+    }
+
+    @Test
+    fun `relay token is stable per account and distinct between accounts`() = runTest {
+        val first = prefs.getOrCreateRelayToken("usr_bob")
+        assertTrue(first.matches(Regex("^[0-9a-f]{64}$")))
+        assertEquals(first, prefs.getOrCreateRelayToken("usr_bob"))
+        assertTrue(first != prefs.getOrCreateRelayToken("usr_carol"))
+    }
+
+    @Test
+    fun `relay-shaped message with blank recipientId is accepted by username`() = runTest {
+        insertUser("usr_bob", "bob")
+        prefs.setActiveUserId("usr_bob")
+
+        repository.handleIncomingEnvelope(aliceToBob("msg_6").copy(recipientId = "", senderId = "acct_1"))
+
+        assertEquals(1, db.conversationDao().observeConversations("usr_bob").first().size)
     }
 
     @Test

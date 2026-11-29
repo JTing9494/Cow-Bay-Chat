@@ -29,10 +29,11 @@ object EnvelopeRouting {
 
     /**
      * Copy of [envelope] that is safe to keep in the wire log: message text is replaced by its
-     * length so the log never stores conversation content.
+     * length and the relay token is masked, so the log never stores content or credentials.
      */
     fun redactForLog(envelope: WsEnvelope): WsEnvelope = envelope.copy(
         body = if (envelope.body.isEmpty()) "" else "[redacted ${envelope.body.length} chars]",
         replyToBody = envelope.replyToBody?.let { "[redacted ${it.length} chars]" },
+        authToken = envelope.authToken?.let { "[redacted]" },
     )
 }
