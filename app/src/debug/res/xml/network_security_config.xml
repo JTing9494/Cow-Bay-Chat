@@ -2,6 +2,8 @@
    Debug builds only: allow plain ws:// so the app can reach a test relay on the emulator host
    (10.0.2.2) or a computer on the local network. Release builds use src/main, which blocks it.
 -->
-<network-security-config>
-    <base-config cleartextTrafficPermitted="true" />
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <base-config
+        cleartextTrafficPermitted="true"
+        tools:ignore="InsecureBaseConfiguration" />
 </network-security-config>
