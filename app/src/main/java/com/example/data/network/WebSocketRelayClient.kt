@@ -1,6 +1,7 @@
 package com.example.data.network
 
 import android.util.Log
+import com.example.BuildConfig
 import com.example.data.local.UserProfileEntity
 import com.squareup.moshi.Moshi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -17,6 +18,8 @@ import okhttp3.WebSocketListener
 import java.util.concurrent.TimeUnit
 
 data class WsWireEvent(
+    /** Local account that owned the socket when this frame was seen; logs are scoped to it. */
+    val ownerUserId: String,
     val direction: String,
     val frameType: String,
     val payloadJson: String,
@@ -25,6 +28,8 @@ data class WsWireEvent(
 
 class WebSocketRelayClient(
     private val moshi: Moshi = Moshi.Builder().build(),
+    /** Plain ws:// is only allowed in debug builds; release builds require wss://. */
+    private val allowCleartext: Boolean = BuildConfig.DEBUG,
 ) {
     private val client = OkHttpClient.Builder()
         .pingInterval(25, TimeUnit.SECONDS)
@@ -49,21 +54,33 @@ class WebSocketRelayClient(
     @Volatile
     private var currentUrl: String = ""
 
+    /** Account the current socket authenticated as; wire events are attributed to it. */
+    @Volatile
+    private var currentOwnerId: String = ""
+
     fun serializeEnvelope(envelope: WsEnvelope): String = envelopeAdapter.toJson(envelope)
 
     fun connect(url: String, user: UserProfileEntity) {
         val trimmed = url.trim()
-        if (!trimmed.startsWith("ws://") && !trimmed.startsWith("wss://")) {
+        val ownerId = user.id
+        val schemeError = when {
+            trimmed.startsWith("wss://") -> null
+            trimmed.startsWith("ws://") && allowCleartext -> null
+            trimmed.startsWith("ws://") -> "Release builds only allow encrypted wss:// endpoints"
+            else -> "WebSocket URL must start with ws:// or wss://"
+        }
+        if (schemeError != null) {
             _connectionState.value = WsConnectionState.Error(
                 url = trimmed,
-                message = "WebSocket URL must start with ws:// or wss://"
+                message = schemeError
             )
             _wireEvents.tryEmit(
                 WsWireEvent(
+                    ownerUserId = ownerId,
                     direction = "SYSTEM",
                     frameType = "URL_ERROR",
                     payloadJson = "{\"url\":\"$trimmed\"}",
-                    statusNote = "Invalid WebSocket URL scheme"
+                    statusNote = schemeError
                 )
             )
             return
@@ -71,6 +88,7 @@ class WebSocketRelayClient(
 
         disconnect(silent = true)
         currentUrl = trimmed
+        currentOwnerId = ownerId
         _connectionState.value = WsConnectionState.Connecting(trimmed)
 
         val request = try {
@@ -104,6 +122,7 @@ class WebSocketRelayClient(
                     webSocket.send(json)
                     _wireEvents.tryEmit(
                         WsWireEvent(
+                            ownerUserId = ownerId,
                             direction = "OUTBOUND",
                             frameType = "AUTH",
                             payloadJson = json,
@@ -116,12 +135,27 @@ class WebSocketRelayClient(
                     try {
                         val parsed = envelopeAdapter.fromJson(text)
                         if (parsed != null) {
+                            val isChat = parsed.type.equals("CHAT_MESSAGE", ignoreCase = true)
+                            if (isChat && !EnvelopeRouting.isAddressedTo(parsed, user.id, user.username)) {
+                                // Not ours: drop it and keep no trace of its sender, recipient or text.
+                                _wireEvents.tryEmit(
+                                    WsWireEvent(
+                                        ownerUserId = ownerId,
+                                        direction = "SYSTEM",
+                                        frameType = "DROPPED",
+                                        payloadJson = "{}",
+                                        statusNote = "Ignored a message addressed to another account"
+                                    )
+                                )
+                                return
+                            }
                             _incomingEnvelopes.tryEmit(parsed)
                             _wireEvents.tryEmit(
                                 WsWireEvent(
+                                    ownerUserId = ownerId,
                                     direction = "INBOUND",
                                     frameType = parsed.type,
-                                    payloadJson = text,
+                                    payloadJson = serializeEnvelope(EnvelopeRouting.redactForLog(parsed)),
                                     statusNote = "Received ${parsed.type} frame"
                                 )
                             )
@@ -130,9 +164,10 @@ class WebSocketRelayClient(
                         Log.w(TAG, "Failed to parse incoming WS frame", e)
                         _wireEvents.tryEmit(
                             WsWireEvent(
+                                ownerUserId = ownerId,
                                 direction = "INBOUND",
                                 frameType = "RAW_TEXT",
-                                payloadJson = text,
+                                payloadJson = "{\"length\":${text.length}}",
                                 statusNote = "Non-envelope payload"
                             )
                         )
@@ -144,6 +179,7 @@ class WebSocketRelayClient(
                     _connectionState.value = WsConnectionState.Disconnected
                     _wireEvents.tryEmit(
                         WsWireEvent(
+                            ownerUserId = ownerId,
                             direction = "SYSTEM",
                             frameType = "CLOSE",
                             payloadJson = "{\"code\":$code,\"reason\":\"$reason\"}",
@@ -157,6 +193,7 @@ class WebSocketRelayClient(
                     _connectionState.value = WsConnectionState.Error(trimmed, msg)
                     _wireEvents.tryEmit(
                         WsWireEvent(
+                            ownerUserId = ownerId,
                             direction = "SYSTEM",
                             frameType = "ERROR",
                             payloadJson = "{\"error\":\"${msg.replace("\"", "'")}\"}",
@@ -176,9 +213,10 @@ class WebSocketRelayClient(
         if (sent) {
             _wireEvents.tryEmit(
                 WsWireEvent(
+                    ownerUserId = currentOwnerId,
                     direction = "OUTBOUND",
                     frameType = envelope.type,
-                    payloadJson = json,
+                    payloadJson = serializeEnvelope(EnvelopeRouting.redactForLog(envelope)),
                     statusNote = "Transmitted to $currentUrl"
                 )
             )
@@ -190,9 +228,10 @@ class WebSocketRelayClient(
         activeSocket?.close(1000, "Client disconnected")
         activeSocket = null
         _connectionState.value = WsConnectionState.Disconnected
-        if (!silent && currentUrl.isNotBlank()) {
+        if (!silent && currentUrl.isNotBlank() && currentOwnerId.isNotBlank()) {
             _wireEvents.tryEmit(
                 WsWireEvent(
+                    ownerUserId = currentOwnerId,
                     direction = "SYSTEM",
                     frameType = "DISCONNECT",
                     payloadJson = "{\"url\":\"$currentUrl\"}",
@@ -200,6 +239,7 @@ class WebSocketRelayClient(
                 )
             )
         }
+        currentOwnerId = ""
     }
 
     private companion object {

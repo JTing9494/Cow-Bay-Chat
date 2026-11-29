@@ -1,5 +1,6 @@
 package com.example.data.local
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -58,9 +59,14 @@ data class MessageEntity(
     val isOutgoing: Boolean,
 )
 
-@Entity(tableName = "ws_logs")
+@Entity(
+    tableName = "ws_logs",
+    indices = [Index(value = ["ownerUserId", "timestampMs"])]
+)
 data class WebSocketLogEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0,
+    /** Local account the frame belongs to; each account only ever sees its own wire log. */
+    @ColumnInfo(defaultValue = "") val ownerUserId: String,
     val direction: String, // OUTBOUND, INBOUND, SYSTEM
     val frameType: String,
     val payloadJson: String,

@@ -6,16 +6,21 @@ import com.example.data.local.MessageEntity
 import com.example.data.local.SessionPreferences
 import com.example.data.local.UserProfileEntity
 import com.example.data.local.WebSocketLogEntity
+import com.example.data.network.EnvelopeRouting
 import com.example.data.network.WsConnectionState
 import com.example.data.network.WsEnvelope
 import com.example.data.network.WebSocketRelayClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.abs
 
@@ -39,8 +44,10 @@ class MessagingRepository(
     init {
         repoScope.launch {
             wsClient.wireEvents.collect { event ->
+                if (event.ownerUserId.isBlank()) return@collect
                 wsLogDao.insertLog(
                     WebSocketLogEntity(
+                        ownerUserId = event.ownerUserId,
                         direction = event.direction,
                         frameType = event.frameType,
                         payloadJson = event.payloadJson,
@@ -82,7 +89,12 @@ class MessagingRepository(
     fun observeMessages(conversationId: String): Flow<List<MessageEntity>> =
         messageDao.observeMessages(conversationId)
 
-    fun observeWsLogs(): Flow<List<WebSocketLogEntity>> = wsLogDao.observeRecentLogs()
+    /** Wire log of the signed-in account only; other local accounts' frames are never exposed. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeWsLogs(): Flow<List<WebSocketLogEntity>> =
+        prefs.activeUserIdFlow.flatMapLatest { userId ->
+            if (userId.isNullOrBlank()) flowOf(emptyList()) else wsLogDao.observeRecentLogs(userId)
+        }
 
     suspend fun registerUser(
         displayName: String,
@@ -114,7 +126,7 @@ class MessagingRepository(
         }
 
         val salt = SecurityUtils.generateSaltHex()
-        val hash = SecurityUtils.hashPassword(password, salt)
+        val hash = withContext(Dispatchers.Default) { SecurityUtils.hashPassword(password, salt) }
         val user = UserProfileEntity(
             id = "usr_${UUID.randomUUID().toString().take(12)}",
             username = cleanUsername,
@@ -140,11 +152,23 @@ class MessagingRepository(
         }
         val user = userDao.getUserByUsername(cleanUsername)
             ?: return Result.failure(IllegalArgumentException("No local SQLite account found for @$cleanUsername."))
-        if (!SecurityUtils.verifyPassword(password, user.passwordSalt, user.passwordHash)) {
+        val verified = withContext(Dispatchers.Default) {
+            SecurityUtils.verifyPassword(password, user.passwordSalt, user.passwordHash)
+        }
+        if (!verified) {
             return Result.failure(IllegalArgumentException("Incorrect password for @$cleanUsername."))
         }
-        prefs.setActiveUserId(user.id)
-        return Result.success(user)
+        val current = if (SecurityUtils.needsRehash(user.passwordHash)) {
+            // Upgrade v1 SHA-256 (or an older work factor) now that we hold the plaintext.
+            val newSalt = SecurityUtils.generateSaltHex()
+            val newHash = withContext(Dispatchers.Default) { SecurityUtils.hashPassword(password, newSalt) }
+            userDao.updatePasswordHash(user.id, newHash, newSalt)
+            user.copy(passwordHash = newHash, passwordSalt = newSalt)
+        } else {
+            user
+        }
+        prefs.setActiveUserId(current.id)
+        return Result.success(current)
     }
 
     suspend fun logout() {
@@ -198,7 +222,7 @@ class MessagingRepository(
         }
 
         val registeredPeer = userDao.getUserByUsername(peerUsername)
-        val peerId = registeredPeer?.id ?: "peer_$peerUsername"
+        val peerId = registeredPeer?.id ?: EnvelopeRouting.remotePeerId(peerUsername)
         val peerName = registeredPeer?.displayName
             ?: peerDisplayNameRaw.trim().ifBlank { peerUsername.replaceFirstChar { it.uppercase() } }
         val peerPhone = registeredPeer?.phoneNumber ?: peerPhoneRaw.trim()
@@ -345,7 +369,8 @@ class MessagingRepository(
     }
 
     suspend fun clearWsLogs() {
-        wsLogDao.clearLogs()
+        val userId = prefs.activeUserIdFlow.firstOrNull()
+        if (!userId.isNullOrBlank()) wsLogDao.clearLogs(userId)
     }
 
     suspend fun setDarkMode(enabled: Boolean?) {
@@ -377,7 +402,8 @@ class MessagingRepository(
         }
     }
 
-    private suspend fun handleIncomingEnvelope(envelope: WsEnvelope) {
+    // Internal so tests can feed frames without a live socket.
+    internal suspend fun handleIncomingEnvelope(envelope: WsEnvelope) {
         val activeUserId = prefs.activeUserIdFlow.firstOrNull() ?: return
         val activeUser = userDao.getUserById(activeUserId) ?: return
 
@@ -385,15 +411,21 @@ class MessagingRepository(
             "ACK", "DELIVERED", "READ_RECEIPT" -> {
                 if (envelope.id.isNotBlank()) {
                     val newStatus = if (envelope.type.uppercase() == "READ_RECEIPT") "READ" else "DELIVERED"
-                    messageDao.updateDeliveryStatus(envelope.id, newStatus)
+                    // Only receipts for messages this account sent may change a status.
+                    messageDao.updateOwnOutgoingStatus(envelope.id, activeUser.id, newStatus)
                 }
             }
             "CHAT_MESSAGE" -> {
                 if (envelope.senderId == activeUser.id) return
-                val peerUsername = envelope.senderUsername.ifBlank { "ws_peer" }
-                val peerId = envelope.senderId.ifBlank { "peer_$peerUsername" }
-                val convId = "${activeUser.id}__$peerId"
-                val existingConv = conversationDao.getConversationById(convId)
+                // Second check before anything reaches Room: the relay may broadcast frames.
+                if (!EnvelopeRouting.isAddressedTo(envelope, activeUser.id, activeUser.username)) return
+                val peerUsername = envelope.senderUsername.trim().removePrefix("@").lowercase()
+                if (peerUsername.isBlank() || peerUsername == activeUser.username.lowercase()) return
+                // Reuse the chat opened by username (peer_<name>) so a remote reply lands in it.
+                val existingConv = conversationDao.getConversationByPeerUsername(activeUser.id, peerUsername)
+                val peerId = existingConv?.peerUserId
+                    ?: envelope.senderId.ifBlank { EnvelopeRouting.remotePeerId(peerUsername) }
+                val convId = existingConv?.id ?: "${activeUser.id}__$peerId"
                 val conv = (existingConv ?: ConversationEntity(
                     id = convId,
                     ownerUserId = activeUser.id,

@@ -23,6 +23,9 @@ interface UserDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertUser(user: UserProfileEntity)
 
+    @Query("UPDATE users SET passwordHash = :passwordHash, passwordSalt = :passwordSalt WHERE id = :userId")
+    suspend fun updatePasswordHash(userId: String, passwordHash: String, passwordSalt: String)
+
     @Query(
         """
         UPDATE users 
@@ -95,6 +98,15 @@ interface MessageDao {
     @Query("UPDATE messages SET deliveryStatus = :status WHERE id = :messageId")
     suspend fun updateDeliveryStatus(messageId: String, status: String)
 
+    /** Receipt update that only touches a message this account sent. Returns rows changed. */
+    @Query(
+        """
+        UPDATE messages SET deliveryStatus = :status
+        WHERE id = :messageId AND senderId = :senderId AND isOutgoing = 1
+        """
+    )
+    suspend fun updateOwnOutgoingStatus(messageId: String, senderId: String, status: String): Int
+
     @Query("DELETE FROM messages WHERE conversationId = :conversationId")
     suspend fun deleteMessagesForConversation(conversationId: String)
 
@@ -104,12 +116,17 @@ interface MessageDao {
 
 @Dao
 interface WebSocketLogDao {
-    @Query("SELECT * FROM ws_logs ORDER BY timestampMs DESC, id DESC LIMIT 100")
-    fun observeRecentLogs(): Flow<List<WebSocketLogEntity>>
+    @Query(
+        """
+        SELECT * FROM ws_logs WHERE ownerUserId = :ownerUserId
+        ORDER BY timestampMs DESC, id DESC LIMIT 100
+        """
+    )
+    fun observeRecentLogs(ownerUserId: String): Flow<List<WebSocketLogEntity>>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertLog(log: WebSocketLogEntity)
 
-    @Query("DELETE FROM ws_logs")
-    suspend fun clearLogs()
+    @Query("DELETE FROM ws_logs WHERE ownerUserId = :ownerUserId")
+    suspend fun clearLogs(ownerUserId: String)
 }
