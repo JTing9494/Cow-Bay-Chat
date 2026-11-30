@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?><!--
+   Release builds: encrypted traffic only, so the relay must be reached over wss://.
+   Debug builds override this file in src/debug to allow ws:// to a local test relay.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

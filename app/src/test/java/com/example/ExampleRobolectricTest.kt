@@ -55,7 +55,7 @@ class ExampleRobolectricTest {
             displayName = "Alice Chen",
             username = "alice_dev",
             phone = "+15550101",
-            password = "secret",
+            password = "secret-pass",
             bio = "Building chat"
         ).getOrThrow()
 
@@ -63,11 +63,11 @@ class ExampleRobolectricTest {
             displayName = "Bob Diaz",
             username = "bob_ops",
             phone = "+15550102",
-            password = "secret",
+            password = "secret-pass",
             bio = "Ops"
         ).getOrThrow()
 
-        val loggedInAlice = repository.loginUser("alice_dev", "secret").getOrThrow()
+        val loggedInAlice = repository.loginUser("alice_dev", "secret-pass").getOrThrow()
         assertEquals(alice.id, loggedInAlice.id)
 
         val convId = repository.startOrOpenConversation(

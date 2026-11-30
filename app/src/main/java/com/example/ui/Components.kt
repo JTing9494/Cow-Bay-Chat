@@ -39,6 +39,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import com.example.data.repository.InputRules
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -154,6 +158,12 @@ fun WsStatusPill(
             MaterialTheme.colorScheme.onSecondaryContainer,
             Icons.Outlined.Sync
         )
+        is WsConnectionState.Reconnecting -> Quad(
+            "Reconnecting...",
+            MaterialTheme.colorScheme.secondaryContainer,
+            MaterialTheme.colorScheme.onSecondaryContainer,
+            Icons.Outlined.Sync
+        )
         is WsConnectionState.Error -> Quad(
             "SQLite Local",
             MaterialTheme.colorScheme.surfaceVariant,
@@ -206,6 +216,8 @@ fun NewChatDialog(
     var username by remember { mutableStateOf("") }
     var displayName by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
+    val usernameError = InputRules.usernameError(username)
+    val submit = { if (usernameError == null) onConfirm(username, displayName, phone) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -221,7 +233,15 @@ fun NewChatDialog(
                     value = username,
                     onValueChange = { username = it },
                     label = { Text("Peer Username (e.g. alex_dev)") },
+                    // Hint only once something is typed; an empty box just keeps the button disabled.
+                    isError = username.isNotEmpty() && usernameError != null,
+                    supportingText = if (username.isNotEmpty() && usernameError != null) {
+                        { Text(usernameError) }
+                    } else {
+                        null
+                    },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("new_chat_username_input"),
@@ -231,6 +251,7 @@ fun NewChatDialog(
                     onValueChange = { displayName = it },
                     label = { Text("Display Name (optional)") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("new_chat_display_name_input"),
@@ -240,14 +261,16 @@ fun NewChatDialog(
                     onValueChange = { phone = it },
                     label = { Text("Phone or Tag (optional)") },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { submit() }),
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(username, displayName, phone) },
-                enabled = username.trim().length >= 3,
+                onClick = submit,
+                enabled = usernameError == null,
                 modifier = Modifier.testTag("confirm_new_chat_button"),
             ) {
                 Text("Open Chat")

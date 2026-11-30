@@ -1,0 +1,18 @@
+{
+  "name": "cowbay-relay-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reference WebSocket relay for CowBay Chat: authenticated identities, recipient-only routing, offline queue.",
+  "type": "module",
+  "main": "src/relay.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test \"test/**/*.test.js\""
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "ws": "8.18.3"
+  }
+}
