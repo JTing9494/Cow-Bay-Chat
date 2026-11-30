@@ -71,6 +71,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.data.local.UserProfileEntity
+import com.example.data.repository.InputRules
 import com.example.ui.theme.LocalChatPalette
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -90,7 +91,32 @@ fun AuthScreen(
     var password by rememberSaveable { mutableStateOf("") }
     var bio by rememberSaveable { mutableStateOf("") }
     var showPassword by rememberSaveable { mutableStateOf(false) }
+    // Field errors show once a field has text or after the first submit attempt (F-11).
+    var submitAttempted by rememberSaveable { mutableStateOf(false) }
     val chatPalette = LocalChatPalette.current
+
+    fun shown(value: String, error: String?) = error?.takeIf { submitAttempted || value.isNotEmpty() }
+    val displayNameError = if (isRegisterMode) shown(displayName, InputRules.displayNameError(displayName)) else null
+    val usernameError = shown(username, InputRules.usernameError(username))
+    val passwordError = if (isRegisterMode) {
+        shown(password, InputRules.newPasswordError(password))
+    } else {
+        "Enter your password.".takeIf { submitAttempted && password.isEmpty() }
+    }
+
+    fun submit() {
+        if (isBusy) return
+        submitAttempted = true
+        val valid = if (isRegisterMode) {
+            InputRules.displayNameError(displayName) == null &&
+                InputRules.usernameError(username) == null &&
+                InputRules.newPasswordError(password) == null
+        } else {
+            InputRules.usernameError(username) == null && password.isNotEmpty()
+        }
+        if (!valid) return
+        if (isRegisterMode) onRegister(displayName, username, phone, password, bio) else onLogin(username, password)
+    }
 
     Box(
         modifier = Modifier
@@ -184,6 +210,7 @@ fun AuthScreen(
                     selected = !isRegisterMode,
                     onClick = {
                         isRegisterMode = false
+                        submitAttempted = false
                         onClearError()
                     },
                     shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
@@ -195,6 +222,7 @@ fun AuthScreen(
                     selected = isRegisterMode,
                     onClick = {
                         isRegisterMode = true
+                        submitAttempted = false
                         onClearError()
                     },
                     shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
@@ -262,6 +290,8 @@ fun AuthScreen(
                                 },
                                 label = { Text(stringResource(R.string.auth_display_name_label)) },
                                 leadingIcon = { Icon(Icons.Outlined.Badge, contentDescription = null) },
+                                isError = displayNameError != null,
+                                supportingText = displayNameError?.let { { Text(it) } },
                                 singleLine = true,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                                 modifier = Modifier
@@ -294,6 +324,8 @@ fun AuthScreen(
                         label = { Text(stringResource(R.string.auth_username_label)) },
                         placeholder = { Text("alex_dev") },
                         leadingIcon = { Icon(Icons.Outlined.AlternateEmail, contentDescription = null) },
+                        isError = usernameError != null,
+                        supportingText = usernameError?.let { { Text(it) } },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         modifier = Modifier
@@ -318,18 +350,18 @@ fun AuthScreen(
                             }
                         },
                         visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                        isError = passwordError != null,
+                        supportingText = when {
+                            passwordError != null -> { { Text(passwordError) } }
+                            isRegisterMode -> { { Text("At least ${InputRules.MIN_PASSWORD_LENGTH} characters.") } }
+                            else -> null
+                        },
                         singleLine = true,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Password,
                             imeAction = if (isRegisterMode) ImeAction.Next else ImeAction.Done,
                         ),
-                        keyboardActions = KeyboardActions(
-                            onDone = {
-                                if (!isRegisterMode && !isBusy) {
-                                    onLogin(username, password)
-                                }
-                            }
-                        ),
+                        keyboardActions = KeyboardActions(onDone = { submit() }),
                         modifier = Modifier
                             .fillMaxWidth()
                             .testTag("auth_password_input"),
@@ -342,6 +374,8 @@ fun AuthScreen(
                             label = { Text(stringResource(R.string.auth_bio_label)) },
                             placeholder = { Text("Hey there! I am using CowBay Chat.") },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardActions = KeyboardActions(onDone = { submit() }),
                             modifier = Modifier.fillMaxWidth(),
                         )
                     }
@@ -363,13 +397,7 @@ fun AuthScreen(
                     }
 
                     Button(
-                        onClick = {
-                            if (isRegisterMode) {
-                                onRegister(displayName, username, phone, password, bio)
-                            } else {
-                                onLogin(username, password)
-                            }
-                        },
+                        onClick = { submit() },
                         enabled = !isBusy,
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier

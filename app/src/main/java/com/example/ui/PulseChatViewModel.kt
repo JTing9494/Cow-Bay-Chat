@@ -3,11 +3,14 @@ package com.example.ui
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.local.ConversationEntity
 import com.example.data.local.UserProfileEntity
 import com.example.data.local.WebSocketLogEntity
 import com.example.data.network.WsConnectionState
+import com.example.data.repository.InputRules
 import com.example.data.repository.MessagingRepository
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +31,7 @@ sealed interface SessionUiState {
 @OptIn(ExperimentalCoroutinesApi::class)
 class PulseChatViewModel(
     private val repository: MessagingRepository,
+    private val allowCleartext: Boolean = BuildConfig.DEBUG,
 ) : ViewModel() {
 
     val sessionState: StateFlow<SessionUiState> = repository.activeUserIdFlow
@@ -106,13 +110,7 @@ class PulseChatViewModel(
     }
 
     fun login(username: String, password: String) {
-        viewModelScope.launch {
-            _isAuthBusy.value = true
-            _authError.value = null
-            val result = repository.loginUser(username, password)
-            result.onFailure { _authError.value = it.message ?: "Sign in failed." }
-            _isAuthBusy.value = false
-        }
+        runAuth("Sign in failed.") { repository.loginUser(username, password) }
     }
 
     fun register(
@@ -122,12 +120,29 @@ class PulseChatViewModel(
         password: String,
         bio: String,
     ) {
+        runAuth("Registration failed.") {
+            repository.registerUser(displayName, username, phone, password, bio)
+        }
+    }
+
+    /**
+     * F-08: the busy flag is cleared in `finally`, so a thrown exception (a database error, say)
+     * can no longer leave the sign-in button spinning forever. A second tap while busy is ignored.
+     */
+    private fun runAuth(fallbackError: String, action: suspend () -> Result<*>) {
+        if (_isAuthBusy.value) return
+        _isAuthBusy.value = true
+        _authError.value = null
         viewModelScope.launch {
-            _isAuthBusy.value = true
-            _authError.value = null
-            val result = repository.registerUser(displayName, username, phone, password, bio)
-            result.onFailure { _authError.value = it.message ?: "Registration failed." }
-            _isAuthBusy.value = false
+            try {
+                action().onFailure { _authError.value = it.message ?: fallbackError }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _authError.value = e.message ?: fallbackError
+            } finally {
+                _isAuthBusy.value = false
+            }
         }
     }
 
@@ -190,16 +205,25 @@ class PulseChatViewModel(
         }
     }
 
+    /** F-09: the banner reports what actually happened, only after the delete has finished. */
     fun deleteConversation(conversationId: String) {
         viewModelScope.launch {
             repository.deleteConversation(conversationId)
-            _statusBanner.value = "Conversation removed from SQLite"
+                .onSuccess { _statusBanner.value = "Conversation deleted" }
+                .onFailure { _statusBanner.value = "Could not delete the conversation: ${it.message ?: "unknown error"}" }
         }
     }
 
+    /** Null when [url] may be used; otherwise the reason it cannot. */
+    fun relayUrlError(url: String): String? = InputRules.relayUrlError(url, allowCleartext)
+
     fun connectWebSocket(url: String, user: UserProfileEntity) {
+        relayUrlError(url)?.let {
+            _statusBanner.value = it
+            return
+        }
         viewModelScope.launch {
-            repository.connectWebSocket(url, user)
+            repository.connectWebSocket(url.trim(), user)
         }
     }
 

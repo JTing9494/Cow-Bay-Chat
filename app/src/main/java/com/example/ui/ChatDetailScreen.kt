@@ -35,7 +35,10 @@ import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -43,6 +46,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -67,13 +72,15 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
-import com.example.data.local.ConversationEntity
 import com.example.data.local.MessageEntity
 import com.example.data.local.UserProfileEntity
 import com.example.data.network.WsConnectionState
+import com.example.data.repository.InputRules
 import com.example.ui.theme.JetBrainsMonoFontFamily
 import com.example.ui.theme.LocalChatPalette
 
@@ -81,28 +88,73 @@ import com.example.ui.theme.LocalChatPalette
 @Composable
 fun ChatDetailScreen(
     currentUser: UserProfileEntity,
-    conversation: ConversationEntity?,
+    conversationLoad: ConversationLoad,
     messages: List<MessageEntity>,
     wsConnectionState: WsConnectionState,
+    messageDraft: String,
+    replyTargetBody: String?,
+    isSending: Boolean,
+    notice: String?,
+    onClearNotice: () -> Unit,
+    onDraftChange: (String) -> Unit,
+    onReplyTargetChange: (String?) -> Unit,
     onBack: () -> Unit,
-    onSendMessage: (body: String, replyToBody: String?) -> Unit,
+    onSend: () -> Unit,
     onDeleteMessage: (String) -> Unit,
-    onClearChat: () -> Unit,
+    onDeleteConversation: () -> Unit,
 ) {
-    var messageDraft by rememberSaveable { mutableStateOf("") }
-    var replyTargetBody by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedMessageForMenu by remember { mutableStateOf<MessageEntity?>(null) }
     var inspectedPayloadJson by remember { mutableStateOf<String?>(null) }
     var showTopMenu by remember { mutableStateOf(false) }
+    var confirmDeleteConversation by rememberSaveable { mutableStateOf(false) }
 
     val listState = rememberLazyListState()
     val chatPalette = LocalChatPalette.current
     val clipboard = LocalClipboardManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    val conversation = (conversationLoad as? ConversationLoad.Ready)?.conversation
+    val draftError = if (messageDraft.isBlank()) null else InputRules.messageError(messageDraft)
+    // F-10: nothing can be sent until the chat row has loaded (or if it no longer exists).
+    val canSend = conversation != null && messageDraft.isNotBlank() && draftError == null && !isSending
 
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.lastIndex)
         }
+    }
+
+    LaunchedEffect(notice) {
+        if (!notice.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(notice)
+            onClearNotice()
+        }
+    }
+
+    if (confirmDeleteConversation) {
+        AlertDialog(
+            onDismissRequest = { confirmDeleteConversation = false },
+            title = { Text("Delete this conversation?") },
+            text = {
+                Text("All messages with ${conversation?.peerDisplayName ?: "this contact"} are removed from this device. This cannot be undone.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteConversation = false
+                        onDeleteConversation()
+                    },
+                    modifier = Modifier.testTag("confirm_delete_conversation_button"),
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteConversation = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     if (inspectedPayloadJson != null) {
@@ -160,7 +212,7 @@ fun ChatDetailScreen(
                     Spacer(Modifier.height(8.dp))
                     TextButton(
                         onClick = {
-                            replyTargetBody = target.body
+                            onReplyTargetChange(target.body)
                             selectedMessageForMenu = null
                         },
                         modifier = Modifier.fillMaxWidth(),
@@ -221,6 +273,7 @@ fun ChatDetailScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -276,10 +329,10 @@ fun ChatDetailScreen(
                         ) {
                             DropdownMenuItem(
                                 text = { Text("Delete Conversation") },
+                                enabled = conversation != null,
                                 onClick = {
                                     showTopMenu = false
-                                    onClearChat()
-                                    onBack()
+                                    confirmDeleteConversation = true
                                 },
                             )
                         }
@@ -324,7 +377,7 @@ fun ChatDetailScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                                 IconButton(
-                                    onClick = { replyTargetBody = null },
+                                    onClick = { onReplyTargetChange(null) },
                                     modifier = Modifier.size(32.dp),
                                 ) {
                                     Icon(
@@ -344,15 +397,34 @@ fun ChatDetailScreen(
                     ) {
                         TextField(
                             value = messageDraft,
-                            onValueChange = { messageDraft = it },
-                            placeholder = { Text("Message @${conversation?.peerUsername.orEmpty()}...") },
+                            onValueChange = onDraftChange,
+                            enabled = conversation != null,
+                            placeholder = {
+                                Text(
+                                    when (conversationLoad) {
+                                        ConversationLoad.Loading -> "Loading chat..."
+                                        ConversationLoad.Missing -> "This chat no longer exists"
+                                        is ConversationLoad.Ready -> "Message @${conversationLoad.conversation.peerUsername}..."
+                                    }
+                                )
+                            },
+                            supportingText = draftError?.let { { Text(it) } },
+                            isError = draftError != null,
                             maxLines = 4,
+                            keyboardOptions = KeyboardOptions(
+                                capitalization = KeyboardCapitalization.Sentences,
+                                imeAction = ImeAction.Send,
+                            ),
+                            keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                             shape = RoundedCornerShape(26.dp),
                             colors = TextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
                                 unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant,
                                 focusedIndicatorColor = Color.Transparent,
                                 unfocusedIndicatorColor = Color.Transparent,
+                                disabledIndicatorColor = Color.Transparent,
+                                errorIndicatorColor = Color.Transparent,
                             ),
                             modifier = Modifier
                                 .weight(1f)
@@ -360,16 +432,10 @@ fun ChatDetailScreen(
                         )
 
                         Surface(
-                            onClick = {
-                                if (messageDraft.isNotBlank()) {
-                                    onSendMessage(messageDraft, replyTargetBody)
-                                    messageDraft = ""
-                                    replyTargetBody = null
-                                }
-                            },
-                            enabled = messageDraft.isNotBlank(),
+                            onClick = onSend,
+                            enabled = canSend,
                             shape = CircleShape,
-                            color = if (messageDraft.isNotBlank()) {
+                            color = if (canSend) {
                                 MaterialTheme.colorScheme.primary
                             } else {
                                 MaterialTheme.colorScheme.surfaceVariant
@@ -379,16 +445,23 @@ fun ChatDetailScreen(
                                 .testTag("chat_send_button"),
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = stringResource(R.string.cd_send_message),
-                                    tint = if (messageDraft.isNotBlank()) {
-                                        MaterialTheme.colorScheme.onPrimary
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    },
-                                    modifier = Modifier.size(22.dp),
-                                )
+                                if (isSending) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = stringResource(R.string.cd_send_message),
+                                        tint = if (canSend) {
+                                            MaterialTheme.colorScheme.onPrimary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -407,7 +480,9 @@ fun ChatDetailScreen(
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter,
         ) {
-            if (messages.isEmpty()) {
+            if (conversationLoad == ConversationLoad.Loading) {
+                CircularProgressIndicator(modifier = Modifier.align(Alignment.Center))
+            } else if (messages.isEmpty()) {
                 Column(
                     modifier = Modifier
                         .widthIn(max = 420.dp)

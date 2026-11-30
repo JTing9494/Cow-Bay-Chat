@@ -159,6 +159,7 @@ private fun AuthenticatedNavHost(
                         avatarColorIndex = colorIndex,
                     )
                 },
+                relayUrlError = mainViewModel::relayUrlError,
                 onConnectWebSocket = { url -> mainViewModel.connectWebSocket(url, currentUser) },
                 onDisconnectWebSocket = mainViewModel::disconnectWebSocket,
                 onClearWsLogs = mainViewModel::clearWsLogs,
@@ -181,21 +182,37 @@ private fun AuthenticatedNavHost(
                     ChatDetailViewModel.Factory(repository, conversationId)
                 }
             )
-            val conversation by detailViewModel.conversation.collectAsStateWithLifecycle()
+            val conversationLoad by detailViewModel.conversationLoad.collectAsStateWithLifecycle()
             val messages by detailViewModel.messages.collectAsStateWithLifecycle()
             val detailWsState by detailViewModel.wsConnectionState.collectAsStateWithLifecycle()
+            val draft by detailViewModel.draft.collectAsStateWithLifecycle()
+            val replyTarget by detailViewModel.replyTarget.collectAsStateWithLifecycle()
+            val isSending by detailViewModel.isSending.collectAsStateWithLifecycle()
+            val notice by detailViewModel.notice.collectAsStateWithLifecycle()
 
             ChatDetailScreen(
                 currentUser = currentUser,
-                conversation = conversation,
+                conversationLoad = conversationLoad,
                 messages = messages,
                 wsConnectionState = detailWsState,
+                messageDraft = draft,
+                replyTargetBody = replyTarget,
+                isSending = isSending,
+                notice = notice,
+                onClearNotice = detailViewModel::clearNotice,
+                onDraftChange = detailViewModel::updateDraft,
+                onReplyTargetChange = detailViewModel::setReplyTarget,
                 onBack = { navController.popBackStack() },
-                onSendMessage = { body, replyTo ->
-                    detailViewModel.sendMessage(currentUser, body, replyTo)
-                },
+                onSend = { detailViewModel.sendDraft(currentUser) },
                 onDeleteMessage = detailViewModel::deleteMessage,
-                onClearChat = detailViewModel::clearConversationHistory,
+                onDeleteConversation = {
+                    detailViewModel.deleteConversation(onDeleted = {
+                        // Only leave if the user is still on this chat; never pop the home screen.
+                        if (navController.currentBackStackEntry?.id == backStackEntry.id) {
+                            navController.popBackStack()
+                        }
+                    })
+                },
             )
         }
     }

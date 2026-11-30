@@ -11,6 +11,7 @@ import com.example.data.network.EnvelopeRouting
 import com.example.data.network.WsConnectionState
 import com.example.data.network.WsEnvelope
 import com.example.data.network.WebSocketRelayClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -104,22 +105,15 @@ class MessagingRepository(
         password: String,
         bio: String,
     ): Result<UserProfileEntity> {
-        val cleanUsername = username.trim().removePrefix("@").lowercase()
+        val cleanUsername = InputRules.normalizeUsername(username)
         val cleanName = displayName.trim()
         val cleanPhone = phone.trim()
         val cleanBio = bio.trim().ifBlank { "Hey there! I am using CowBay Chat." }
 
-        if (cleanName.length < 2) {
-            return Result.failure(IllegalArgumentException("Display name must be at least 2 characters."))
-        }
-        if (!cleanUsername.matches(Regex("^[a-z0-9_]{3,24}$"))) {
-            return Result.failure(
-                IllegalArgumentException("Username must be 3–24 lowercase letters, numbers, or underscores.")
-            )
-        }
-        if (password.length < 4) {
-            return Result.failure(IllegalArgumentException("Password must be at least 4 characters."))
-        }
+        val invalid = InputRules.displayNameError(displayName)
+            ?: InputRules.usernameError(username)
+            ?: InputRules.newPasswordError(password)
+        if (invalid != null) return Result.failure(IllegalArgumentException(invalid))
 
         val existing = userDao.getUserByUsername(cleanUsername)
         if (existing != null) {
@@ -147,7 +141,7 @@ class MessagingRepository(
     }
 
     suspend fun loginUser(username: String, password: String): Result<UserProfileEntity> {
-        val cleanUsername = username.trim().removePrefix("@").lowercase()
+        val cleanUsername = InputRules.normalizeUsername(username)
         if (cleanUsername.isBlank() || password.isBlank()) {
             return Result.failure(IllegalArgumentException("Enter both username and password."))
         }
@@ -186,9 +180,7 @@ class MessagingRepository(
         avatarColorIndex: Int,
     ): Result<Unit> {
         val cleanName = displayName.trim()
-        if (cleanName.length < 2) {
-            return Result.failure(IllegalArgumentException("Display name must be at least 2 characters."))
-        }
+        InputRules.displayNameError(displayName)?.let { return Result.failure(IllegalArgumentException(it)) }
         userDao.updateProfile(
             userId = userId,
             displayName = cleanName,
@@ -207,12 +199,8 @@ class MessagingRepository(
         peerDisplayNameRaw: String,
         peerPhoneRaw: String = "",
     ): Result<String> {
-        val peerUsername = peerUsernameRaw.trim().removePrefix("@").lowercase()
-        if (!peerUsername.matches(Regex("^[a-z0-9_]{3,24}$"))) {
-            return Result.failure(
-                IllegalArgumentException("Peer username must be 3–24 lowercase letters, numbers, or underscores.")
-            )
-        }
+        val peerUsername = InputRules.normalizeUsername(peerUsernameRaw)
+        InputRules.usernameError(peerUsernameRaw)?.let { return Result.failure(IllegalArgumentException(it)) }
         if (peerUsername == ownerUser.username.lowercase()) {
             return Result.failure(IllegalArgumentException("You cannot start a chat with yourself."))
         }
@@ -296,12 +284,15 @@ class MessagingRepository(
         conversationDao.setPinned(conversationId, isPinned)
     }
 
-    suspend fun deleteConversation(conversationId: String) {
-        messageDao.deleteMessagesForConversation(conversationId)
-        conversationDao.deleteConversation(conversationId)
+    /** Deletes the chat and its messages together; the result tells the UI whether to confirm it (F-09). */
+    suspend fun deleteConversation(conversationId: String): Result<Unit> = catchingFailures {
+        db.withTransaction {
+            messageDao.deleteMessagesForConversation(conversationId)
+            conversationDao.deleteConversation(conversationId)
+        }
     }
 
-    suspend fun deleteMessage(messageId: String) {
+    suspend fun deleteMessage(messageId: String): Result<Unit> = catchingFailures {
         messageDao.deleteMessage(messageId)
     }
 
@@ -311,9 +302,16 @@ class MessagingRepository(
         body: String,
         replyToBody: String? = null,
     ): Result<Unit> {
-        val cleanBody = body.trim()
-        if (cleanBody.isEmpty()) return Result.success(Unit)
+        InputRules.messageError(body)?.let { return Result.failure(IllegalArgumentException(it)) }
+        return catchingFailures { storeAndSend(sender, conversation, body.trim(), replyToBody) }
+    }
 
+    private suspend fun storeAndSend(
+        sender: UserProfileEntity,
+        conversation: ConversationEntity,
+        cleanBody: String,
+        replyToBody: String?,
+    ) {
         val now = System.currentTimeMillis()
         val messageId = "msg_${UUID.randomUUID().toString().take(12)}"
         val envelope = WsEnvelope(
@@ -368,7 +366,6 @@ class MessagingRepository(
             // Forward-only update: if the relay's ACK already marked it DELIVERED, this is a no-op.
             messageDao.updateOwnOutgoingStatus(messageId, sender.id, "SENT_WS")
         }
-        return Result.success(Unit)
     }
 
     private suspend fun deliverToLocalPeer(
@@ -456,6 +453,16 @@ class MessagingRepository(
             }
         }
     }
+
+    /** Like runCatching, but never swallows coroutine cancellation. */
+    private inline fun <T> catchingFailures(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
 
     // Internal so tests can feed frames without a live socket.
     internal suspend fun handleIncomingEnvelope(envelope: WsEnvelope) {

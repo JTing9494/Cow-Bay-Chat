@@ -15,7 +15,9 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         WebSocketLogEntity::class,
     ],
     version = 2,
-    exportSchema = false,
+    // Schemas are written to app/schemas/ and committed, so every future version bump has a
+    // reviewable diff and MigrationTest can check the migration against it (F-12).
+    exportSchema = true,
 )
 abstract class AppDatabase : RoomDatabase() {
     abstract fun userDao(): UserDao
@@ -39,6 +41,9 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        /** Every migration, oldest first; tests open the database with exactly this list. */
+        val ALL_MIGRATIONS: Array<Migration> = arrayOf(MIGRATION_1_2)
+
         @Volatile
         private var INSTANCE: AppDatabase? = null
 
@@ -49,8 +54,10 @@ abstract class AppDatabase : RoomDatabase() {
                     AppDatabase::class.java,
                     "pulsechat_sqlite.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
-                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .addMigrations(*ALL_MIGRATIONS)
+                    // Only a downgrade (installing an older build) may wipe data. A missing
+                    // upgrade migration must fail loudly instead of silently erasing chats.
+                    .fallbackToDestructiveMigrationOnDowngrade(dropAllTables = true)
                     .build()
                     .also { INSTANCE = it }
             }

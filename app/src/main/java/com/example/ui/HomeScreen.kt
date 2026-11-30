@@ -68,6 +68,12 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import com.example.data.repository.InputRules
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -115,6 +121,7 @@ fun HomeScreen(
     onTogglePin: (conversationId: String, currentlyPinned: Boolean) -> Unit,
     onDeleteConversation: (conversationId: String) -> Unit,
     onUpdateProfile: (displayName: String, phone: String, bio: String, statusText: String, colorIndex: Int) -> Unit,
+    relayUrlError: (String) -> String?,
     onConnectWebSocket: (String) -> Unit,
     onDisconnectWebSocket: () -> Unit,
     onClearWsLogs: () -> Unit,
@@ -352,6 +359,7 @@ fun HomeScreen(
                             wsLogs = wsLogs,
                             darkModePref = darkModePref,
                             onUpdateProfile = onUpdateProfile,
+                            relayUrlError = relayUrlError,
                             onConnectWebSocket = onConnectWebSocket,
                             onDisconnectWebSocket = onDisconnectWebSocket,
                             onClearWsLogs = onClearWsLogs,
@@ -375,6 +383,31 @@ private fun ChatsTabContent(
     onDeleteConversation: (String) -> Unit,
     onStartNewChat: () -> Unit,
 ) {
+    var pendingDelete by remember { mutableStateOf<ConversationEntity?>(null) }
+    pendingDelete?.let { target ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            title = { Text("Delete this conversation?") },
+            text = {
+                Text("All messages with ${target.peerDisplayName} are removed from this device. This cannot be undone.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingDelete = null
+                        onDeleteConversation(target.id)
+                    },
+                    modifier = Modifier.testTag("confirm_delete_conversation_button"),
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            },
+        )
+    }
+
     val filtered = remember(conversations, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isBlank()) conversations
@@ -454,7 +487,7 @@ private fun ChatsTabContent(
                     conversation = conv,
                     onClick = { onOpenConversation(conv.id) },
                     onTogglePin = { onTogglePin(conv.id, conv.isPinned) },
-                    onDelete = { onDeleteConversation(conv.id) },
+                    onDelete = { pendingDelete = conv },
                 )
                 HorizontalDivider(
                     modifier = Modifier.padding(start = 78.dp, end = 16.dp),
@@ -713,6 +746,7 @@ private fun SyncAndProfileTabContent(
     wsLogs: List<WebSocketLogEntity>,
     darkModePref: Boolean?,
     onUpdateProfile: (displayName: String, phone: String, bio: String, statusText: String, colorIndex: Int) -> Unit,
+    relayUrlError: (String) -> String?,
     onConnectWebSocket: (String) -> Unit,
     onDisconnectWebSocket: () -> Unit,
     onClearWsLogs: () -> Unit,
@@ -782,11 +816,15 @@ private fun SyncAndProfileTabContent(
                     }
                 }
 
+                val displayNameError = InputRules.displayNameError(displayName)
                 OutlinedTextField(
                     value = displayName,
                     onValueChange = { displayName = it },
                     label = { Text(stringResource(R.string.auth_display_name_label)) },
+                    isError = displayNameError != null,
+                    supportingText = displayNameError?.let { { Text(it) } },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
@@ -813,6 +851,7 @@ private fun SyncAndProfileTabContent(
 
                 Button(
                     onClick = { onUpdateProfile(displayName, phone, bio, statusText, colorIndex) },
+                    enabled = displayNameError == null,
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("save_profile_button"),
@@ -850,12 +889,25 @@ private fun SyncAndProfileTabContent(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
 
+                // While retrying, the button offers Disconnect so the user can stop the retries.
+                val isConnected = wsConnectionState is WsConnectionState.Connected ||
+                    wsConnectionState is WsConnectionState.Connecting ||
+                    wsConnectionState is WsConnectionState.Reconnecting
+                val urlError = relayUrlError(wsUrlInput)
                 OutlinedTextField(
                     value = wsUrlInput,
                     onValueChange = { wsUrlInput = it },
                     label = { Text("WebSocket Server Endpoint") },
-                    placeholder = { Text("ws://10.0.2.2:8080/ws") },
+                    placeholder = { Text("ws://127.0.0.1:8080/ws") },
+                    isError = urlError != null && !isConnected,
+                    supportingText = if (urlError != null && !isConnected) {
+                        { Text(urlError) }
+                    } else {
+                        null
+                    },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { if (!isConnected && urlError == null) onConnectWebSocket(wsUrlInput) }),
                     modifier = Modifier
                         .fillMaxWidth()
                         .testTag("ws_url_input"),
@@ -878,14 +930,11 @@ private fun SyncAndProfileTabContent(
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    // While retrying, the button offers Disconnect so the user can stop the retries.
-                    val isConnected = wsConnectionState is WsConnectionState.Connected ||
-                        wsConnectionState is WsConnectionState.Connecting ||
-                        wsConnectionState is WsConnectionState.Reconnecting
                     Button(
                         onClick = {
                             if (isConnected) onDisconnectWebSocket() else onConnectWebSocket(wsUrlInput)
                         },
+                        enabled = isConnected || urlError == null,
                         modifier = Modifier
                             .weight(1f)
                             .testTag("ws_connect_button"),
